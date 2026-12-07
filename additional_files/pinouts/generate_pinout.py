@@ -3,15 +3,18 @@
 Generate pinout_table.json from variant.h files.
 
 Usage:
-    python3 generate_pinout.py [-t template.json] [variants_directory] [output_file]
+    python3 generate_pinout.py [-t template.json] [--pinmap-report path] [variants_directory] [output_file]
 
 Arguments:
     -t template.json: JSON file with defines structure (default: none)
+    --pinmap-report: Path to the pin map translation report file
+                     (default: <output_file>.pinmap_report.txt)
     variants_directory: Path to variants directory (default: ./variants)
     output_file: Output JSON file (default: pinout_table.json)
 
 Output:
     Creates pinout_table.json in current directory
+    Creates <output_file>.pinmap_report.txt with the pin map translation report
 
 Examples:
     python3 generate_pinout.py /path/to/meshtastic/variants
@@ -229,6 +232,251 @@ def extract_defines_from_file(file_path, pins_arduino=None):
     return defines
 
 
+def extract_digital_pin_map(variant_cpp_path):
+    """Extract the g_ADigitalPinMap array definition from a variant.cpp file.
+
+    The Arduino framework treats a pin define value as an index into
+    g_ADigitalPinMap, so the script must resolve logical pin numbers the same
+    way the compiler does.
+
+    Supports both declaration forms found in real firmware trees:
+        const uint32_t g_ADigitalPinMap[] = { ... };
+        const uint32_t g_ADigitalPinMap[PINS_COUNT + 1] = { ... };
+    References such as g_ADigitalPinMap[digitalPin] (no '=' after ']') are
+    not definitions and are skipped. The array body is parsed positionally
+    over the whole content (not line by line): comments are stripped first,
+    then all numeric tokens (decimal and hex 0x.../0X...) are extracted;
+    a trailing comma is allowed.
+
+    Args:
+        variant_cpp_path: Path to variant.cpp file
+
+    Returns:
+        list[int] | None: pin map (index = logical pin number, value =
+        physical GPIO), or None if the file is missing or the definition is
+        not found
+    """
+    cpp_path = Path(variant_cpp_path)
+    if not cpp_path.exists():
+        return None
+
+    try:
+        with open(cpp_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+    except Exception as e:
+        print(f"⚠️  Error reading {cpp_path}: {e}")
+        return None
+
+    # Find the map definition: '[' ... ']' ... '=' — this rejects references
+    # like g_ADigitalPinMap[digitalPin] (no '=' after ']'). The negative
+    # lookahead (?![=!><]) rejects comparisons ('==', '!=', '>=', '<=') that
+    # would otherwise be mistaken for a definition. Both actual declaration
+    # forms are covered: empty '[]' and a size expression like
+    # [PINS_COUNT + 1].
+    brace_start = -1
+    for match in re.finditer(r'g_ADigitalPinMap\s*\[[^\]]*\]\s*=(?![=!><])', content):
+        brace_pos = content.find('{', match.end())
+        if brace_pos == -1:
+            continue
+        # No ';' may appear between '=' and '{' — otherwise this is not an
+        # array definition (guard against false positives like an element
+        # assignment followed by other code)
+        if ';' in content[match.end():brace_pos]:
+            continue
+        brace_start = brace_pos
+        break
+
+    if brace_start == -1:
+        return None
+
+    depth = 0
+    brace_end = -1
+    for i in range(brace_start, len(content)):
+        if content[i] == '{':
+            depth += 1
+        elif content[i] == '}':
+            depth -= 1
+            if depth == 0:
+                brace_end = i
+                break
+
+    if brace_end == -1:
+        return None
+
+    body = content[brace_start + 1:brace_end]
+
+    # Strip comments (// to end of line, /* ... */ blocks)
+    body = re.sub(r'/\*.*?\*/', ' ', body, flags=re.DOTALL)
+    body = re.sub(r'//[^\n]*', ' ', body)
+
+    # Extract all numeric tokens: decimal and hex (0x.../0X...).
+    # Position = ordinal number of the value (0-based).
+    values = []
+    for token in re.findall(r'0[xX][0-9a-fA-F]+|\d+', body):
+        try:
+            values.append(int(token, 16) if token[:2].lower() == '0x' else int(token))
+        except ValueError:
+            continue
+
+    return values
+
+
+def _parse_pin_value_core(value):
+    """Parse the numeric core of a define value string.
+
+    Strips wrappers '(', ')', integer literal suffixes (ul/u/l in any case)
+    and spaces; computes a sum of the form 'a + b' (both non-negative
+    integers) if the core is a sum.
+
+    Examples:
+        '(22)'          -> 22
+        '22'            -> 22
+        '(64000000ul)'  -> 64000000
+        '(-1)'          -> None (negative values are not translated)
+        '(32 + 3)'      -> 35
+        'true'          -> None
+
+    Args:
+        value: Define value string as extracted from variant.h
+
+    Returns:
+        int | None: numeric core, or None if the value is not a non-negative
+        integer (possibly wrapped in parentheses / a sum)
+    """
+    if value is None:
+        return None
+
+    core = str(value).strip()
+
+    # Strip outer wrapper parentheses (balanced, e.g. '(22)' or '(32 + 3)')
+    while core.startswith('(') and core.endswith(')'):
+        inner = core[1:-1]
+        if inner.count('(') == inner.count(')'):
+            core = inner.strip()
+        else:
+            break
+
+    # Sum of the form 'a + b' (both non-negative integers)
+    sum_match = re.fullmatch(r'(\d+)\s*\+\s*(\d+)', core)
+    if sum_match:
+        return int(sum_match.group(1)) + int(sum_match.group(2))
+
+    # Integer literal: digits with optional integer literal suffixes
+    # (u/l/ul in any case and order)
+    int_match = re.fullmatch(r'(\d+)\s*(?:[uUlL]+)?', core)
+    if int_match:
+        return int(int_match.group(1))
+
+    return None
+
+
+def _is_config_define(define_name, template):
+    """Check whether a define belongs to a config category of the template.
+
+    Rule 1 (priority): config-category defines from defines_structure.json
+    (interface counts, ADC resolution, LED state, etc.) are never translated
+    through the pin map — they are not pin numbers. The template lookup is
+    the only no-heuristics source for this.
+    """
+    if not template:
+        return False
+    return define_name in template.get('config', {})
+
+
+def apply_pin_map(defines, pin_map, template, env_name, board, report):
+    """Translate define values through the g_ADigitalPinMap.
+
+    Rules (updated RSR, 'Правила решения' 2.1–2.4):
+      1. Config protection (priority): defines listed in the template's
+         config lookup are never translated - they stay as is.
+      2. Marker guard: if pin_map[index] == 255 (the 'pin not available'
+         marker 0xff/NRFX_SPIM_PIN_NOT_USED), the value is NOT replaced,
+         but the case is always reported as 'marker' (risk 4 PRD).
+      3. Numeric core: strips '(...)' wrappers, integer literal suffixes,
+         evaluates 'a + b' sums (see _parse_pin_value_core).
+      4. Translation applies only when the define is not config-protected,
+         the core is a non-negative integer and index < len(pin_map).
+    The record form is preserved: '(22)' -> '(15)', '22' -> '15',
+    '(32 + 3)' -> '(35)' (the wrapper is kept). Aliases are not expanded.
+
+    Args:
+        defines: Dict of define name -> value (mutated in place)
+        pin_map: List of physical GPIO values (index = logical pin number),
+                 or None if the variant has no map
+        template: Template lookup dict from load_defines_template() (with
+                  'pins'/'config' lookups), or None if no template is used
+        env_name: Environment name (stored in report entries)
+        board: Board name (stored in report entries)
+        report: List for accumulating translation report entries (dicts with
+                env_name/board/define/old/new/status)
+
+    Returns:
+        int: number of translated defines
+    """
+    if not pin_map:
+        return 0
+
+    translated = 0
+
+    for define_name, define_value in defines.items():
+        # Rule 1 (priority): config-category defines are never translated
+        if _is_config_define(define_name, template):
+            continue
+
+        core = _parse_pin_value_core(define_value)
+
+        if core is None:
+            # Not a numeric value (names, true/false, FALLING, fractions,
+            # negative values) - left as is, not reported
+            continue
+
+        if core >= len(pin_map):
+            # Outside the map range - value is never changed. The entry is
+            # accumulated but filtered out of the report unless it differs
+            # (old == new entries are noise, see rule 4.2)
+            report.append({
+                'env_name': env_name,
+                'board': board,
+                'define': define_name,
+                'old': define_value,
+                'new': define_value,
+                'status': 'out_of_range'
+            })
+            continue
+
+        mapped_value = pin_map[core]
+
+        # Rule 2 (marker guard): a mapped value of 255 is the 'pin not
+        # available' marker (0xff/NRFX_SPIM_PIN_NOT_USED) - the value is
+        # NOT replaced, but the case is always reported
+        if mapped_value == 255:
+            report.append({
+                'env_name': env_name,
+                'board': board,
+                'define': define_name,
+                'old': define_value,
+                'new': define_value,
+                'status': 'marker'
+            })
+            continue
+
+        # Preserve the record form: keep parentheses if they were present
+        wrapped = str(define_value).strip().startswith('(')
+        defines[define_name] = f'({mapped_value})' if wrapped else str(mapped_value)
+        translated += 1
+
+        report.append({
+            'env_name': env_name,
+            'board': board,
+            'define': define_name,
+            'old': define_value,
+            'new': defines[define_name],
+            'status': 'translated'
+        })
+
+    return translated
+
+
 def load_defines_template(template_file):
     """Load defines structure from JSON template file."""
     if not template_file:
@@ -289,17 +537,23 @@ def categorize_with_template(define_name, define_value, template):
     return None
 
 
-def generate_pinout_table(variants_dir, template=None):
+def generate_pinout_table(variants_dir, template=None, pinmap_report=None):
     """Generate the complete pinout table JSON structure.
 
     Args:
         variants_dir: Path to variants directory
         template: Optional template lookup dict from load_defines_template()
+        pinmap_report: Optional list for accumulating pin map translation
+                       report entries
     """
 
     print(f"\n{'='*60}")
     print("🔍 Analyzing platformio.ini environments...")
     print('='*60)
+
+    # Pin map translation report entries (accumulated across all environments)
+    if pinmap_report is None:
+        pinmap_report = []
 
     # Find all environment sections from all platformio.ini files
     all_environments = find_all_environments(variants_dir)
@@ -376,8 +630,21 @@ def generate_pinout_table(variants_dir, template=None):
         if pins_arduino_file.exists():
             pins_arduino = extract_pins_from_arduino(pins_arduino_file)
 
+        # Read the g_ADigitalPinMap from variant.cpp (the Arduino framework
+        # treats a pin define value as an index into this map)
+        pin_map = extract_digital_pin_map(variant_dir / 'variant.cpp')
+
         # Extract defines
         defines = extract_defines_from_file(variant_file, pins_arduino=pins_arduino)
+
+        # Translate numeric define values through the pin map (before
+        # categorization; categories, define names and metadata are unchanged)
+        translated_count = apply_pin_map(defines, pin_map, template,
+                                         env_name, board, pinmap_report)
+
+        if pin_map is not None:
+            print(f"    🗺️  g_ADigitalPinMap: {len(pin_map)} entries, "
+                  f"{translated_count} defines translated")
 
         # Separate pins (by category) from config (by category) and other
         pins = defaultdict(dict)
@@ -439,6 +706,18 @@ def generate_pinout_table(variants_dir, template=None):
     print(f"  MCU families: {families_count}")
     for family, stats in sorted(families_in_variants.items()):
         print(f"    {family}: {stats['total']} variants")
+
+    # Pin map translation report block (human-readable, in stdout).
+    # No-op entries (old == new) are filtered out; marker positions are
+    # always shown.
+    print(f"\n{'='*60}")
+    print("🗺️  Pin map translation report:")
+    visible_entries = [e for e in pinmap_report if _is_significant_pinmap_entry(e)]
+    if visible_entries:
+        for entry in visible_entries:
+            print(f"  {_pinmap_entry_line(entry)}")
+    else:
+        print("  (no defines were translated through the pin map)")
     print('='*60)
 
     return result
@@ -458,6 +737,67 @@ def save_results(data, output_file="pinout_table.json"):
     return output_path
 
 
+# Human-readable status text for the pin map translation report
+# (shared by the stdout block and the report file)
+_PINMAP_STATUS_TEXT = {
+    'translated': 'translated',
+    'out_of_range': 'out of range',
+    'marker': 'marker position',
+}
+
+
+def _pinmap_entry_line(entry):
+    """Format a pin map translation report entry as a text line."""
+    status_text = _PINMAP_STATUS_TEXT.get(entry['status'], entry['status'])
+    return (f"{entry['env_name']} ({entry['board']}): "
+            f"{entry['define']} {entry['old']} -> {entry['new']} [{status_text}]")
+
+
+def _is_significant_pinmap_entry(entry):
+    """Decide whether a report entry is shown in the report.
+
+    Noise is filtered out (rule 4.2): no-op translations on identity maps
+    are not shown. Marker positions and out-of-range values are always
+    shown, even when old == new (PRD risk 2: values outside the map range
+    and marker hits must not pass silently).
+    """
+    if entry['status'] in ('marker', 'out_of_range'):
+        return True
+    return entry['old'] != entry['new']
+
+
+def save_pinmap_report(report_entries, report_path):
+    """Save the pin map translation report to a text file.
+
+    No-op translations are filtered out; marker positions and out-of-range
+    values are always included.
+
+    Args:
+        report_entries: List of report entry dicts (env_name/board/define/
+                        old/new/status) from generate_pinout_table()
+        report_path: Path to the report text file
+    """
+    report_file = Path(report_path)
+
+    lines = [
+        "Pin map translation report (g_ADigitalPinMap)",
+        f"Generated: {datetime.now().isoformat()}",
+        "",
+    ]
+
+    visible_entries = [e for e in report_entries if _is_significant_pinmap_entry(e)]
+    if visible_entries:
+        for entry in visible_entries:
+            lines.append(_pinmap_entry_line(entry))
+    else:
+        lines.append("(no defines were translated through the pin map)")
+
+    with open(report_file, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+
+    print(f"🗺️  Pin map translation report: {report_file}")
+
+
 def main():
     """Main entry point."""
 
@@ -474,6 +814,9 @@ Examples:
     )
     parser.add_argument('-t', '--template', type=str, default=None,
                         help='JSON file with defines structure (template)')
+    parser.add_argument('--pinmap-report', type=str, default=None,
+                        help='Path to the pin map translation report file '
+                             '(default: <output_file>.pinmap_report.txt)')
     parser.add_argument('variants_dir', type=str, nargs='?',
                         default='./variants',
                         help='Path to variants directory (default: ./variants)')
@@ -486,6 +829,7 @@ Examples:
     template_file = args.template
     variants_dir = args.variants_dir
     output_file = args.output_file
+    pinmap_report_file = args.pinmap_report or f"{output_file}.pinmap_report.txt"
 
     # Load template if provided
     template = None
@@ -501,6 +845,8 @@ Examples:
             sys.exit(1)
     else:
         print("⚠️  No template provided (-t flag). All defines will be categorized as 'other'.")
+        print("⚠️  Config protection is DISABLED without a template: config-style constants "
+              "(e.g. interface counts) may be translated through the pin map.")
 
     print(f"""
 ╔══════════════════════════════════════════════════════════════╗
@@ -513,11 +859,16 @@ Examples:
     """)
 
     try:
-        # Generate pinout table
-        data = generate_pinout_table(variants_dir, template=template)
+        # Generate pinout table (collecting pin map translation report)
+        pinmap_report = []
+        data = generate_pinout_table(variants_dir, template=template,
+                                     pinmap_report=pinmap_report)
 
         # Save to file
         save_results(data, output_file)
+
+        # Save the pin map translation report next to the output file
+        save_pinmap_report(pinmap_report, pinmap_report_file)
 
         print(f"\n🎉 Done! You can now use the JSON file:")
         print(f"   jq '.variants.\"tbeam_v07\"' {output_file}")
